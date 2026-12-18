@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Mini Svelte 5 Compiler</title>
+</head>
+<body>
+
+<script>
+// 1. Minimal Svelte 5 Signals Runtime
+const RUNTIME_CODE = `
+let activeEffect = null;
+
+function $$state(initial) {
+  let value = initial;
+  const subscribers = new Set();
+  return {
+    get value() {
+      if (activeEffect) subscribers.add(activeEffect);
+      return value;
+    },
+    set value(newValue) {
+      if (Object.is(value, newValue)) return;
+      value = newValue;
+      for (const fn of [...subscribers]) fn();
+    }
+  };
+}
+
+function $$derived(fn) {
+  const signal = $$state(undefined);
+  $$effect(() => { signal.value = fn(); });
+  return { get value() { return signal.value; } };
+}
+
+function $$effect(fn) {
+  const run = () => {
+    const prev = activeEffect;
+    activeEffect = run;
+    try { fn(); } finally { activeEffect = prev; }
+  };
+  run();
+}
+`.trim();
+
+// 2. Mini Svelte 5 Compiler
+function compileSvelte5(source) {
+  const rawScript = (source.match(/<script[^>]*>([\s\S]*?)<\/script>/i)?.[1] || '').trim();
+  const rawStyle  = (source.match(/<style[^>]*>([\s\S]*?)<\/style>/i)?.[1] || '').trim();
+  const template  = source
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+    .trim();
+
+  const runeVars = new Set();
+
+  const rewrite = (code) => {
+    if (!runeVars.size) return code;
+    const re = new RegExp(`\\b(${[...runeVars].join('|')})\\b`, 'g');
+    return code.replace(re, '$1.value');
+  };
+
+  let script = rawScript
+    .replace(/\b(?:let|const)\s+([a-zA-Z_$][\w$]*)\s*=\s*\$state\(([^)]*)\)/g, (_, name, init) => {
+      const compiledInit = rewrite(init);
+      runeVars.add(name);
+      return `const ${name} = $$state(${compiledInit})`;
+    })
+    .replace(/\b(?:let|const)\s+([a-zA-Z_$][\w$]*)\s*=\s*\$derived\(([^)]*)\)/g, (_, name, expr) => {
+      const compiledExpr = rewrite(expr);
+      runeVars.add(name);
+      return `const ${name} = $$derived(() => (${compiledExpr}))`;
+    })
+    .replace(/\$effect\(/g, () => '$$effect(');
+
+  script = script
+    .split('\n')
+    .map(line => (/=\s*\$\$(?:state|derived)\(/.test(line) ? line : rewrite(line)))
+    .join('\n');
+
+  let id = 0;
+  const listeners = [];
+  const bindings = [];
+
+  const html = template
+    .replace(/\bon:?([a-z]+)=\{([^}]+)\}/gi, (_, event, handler) => {
+      const evId = `ev_${id++}`;
+      listeners.push({ evId, event, handler: rewrite(handler.trim()) });
+      return `data-ev="${evId}"`;
+    })
+    .replace(/\{([^}]+)\}/g, (_, expr) => {
+      const bindId = `b_${id++}`;
+      bindings.push({ bindId, expr: rewrite(expr.trim()) });
+      return `<span data-bind="${bindId}"></span>`;
+    });
+
+  return `
+${RUNTIME_CODE}
+
+function mount(target) {
+  ${rawStyle ? `const style = Object.assign(document.createElement('style'), { textContent: ${JSON.stringify(rawStyle)} }); document.head.appendChild(style);` : ''}
+  const root = document.createElement('div');
+  root.innerHTML = ${JSON.stringify(html)};
+
+  ${script}
+
+  ${bindings.map(b => `
+  const node_${b.bindId} = root.querySelector('[data-bind="${b.bindId}"]');
+  $$effect(() => { if (node_${b.bindId}) node_${b.bindId}.textContent = (${b.expr}); });`).join('')}
+
+  ${listeners.map(l => `
+  root.querySelector('[data-ev="${l.evId}"]')?.addEventListener('${l.event}', ${l.handler});`).join('')}
+
+  target.appendChild(root);
+
+  return {
+    destroy() {
+      root.remove();
+      ${rawStyle ? 'style.remove();' : ''}
+    }
+  };
+}`.trim();
+}
+
+// 3. Component Source & Mount
+const svelte5Source = `
+<script>
+  let count = $state(0);
+  let doubled = $derived(count * 2);
+
+  $effect(() => {
+    console.log('Count changed to:', count);
+  });
+
+  function increment() {
+    count += 1;
+  }
+\x3C/script>
+
+<button onclick={increment}>
+  Count: {count} (Doubled: {doubled})
+</button>
+
+<style>
+  button { font-size: 1.1rem; padding: 8px 14px; cursor: pointer; }
+</style>
+`;
+
+const compiledCode = compileSvelte5(svelte5Source);
+new Function(compiledCode + '\nmount(document.body);')();
+</script>
+</body>
+</html>
