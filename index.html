@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Mini Svelte 5 Compiler</title>
+  <title>Mini Svelte 5 Compiler (With Components)</title>
 </head>
 <body>
 
@@ -43,8 +43,8 @@ function $$effect(fn) {
 }
 `.trim();
 
-// 2. Mini Svelte 5 Compiler
-function compileSvelte5(source) {
+// 2. Compile a Single Component Definition
+function compileComponent(source) {
   const rawScript = (source.match(/<script[^>]*>([\s\S]*?)<\/script>/i)?.[1] || '').trim();
   const rawStyle  = (source.match(/<style[^>]*>([\s\S]*?)<\/style>/i)?.[1] || '').trim();
   const template  = source
@@ -53,14 +53,29 @@ function compileSvelte5(source) {
     .trim();
 
   const runeVars = new Set();
+  const propVars = new Set();
 
   const rewrite = (code) => {
-    if (!runeVars.size) return code;
-    const re = new RegExp(`\\b(${[...runeVars].join('|')})\\b`, 'g');
-    return code.replace(re, '$1.value');
+    let out = code;
+    if (runeVars.size) {
+      const re = new RegExp(`\\b(${[...runeVars].join('|')})\\b`, 'g');
+      out = out.replace(re, '$1.value');
+    }
+    if (propVars.size) {
+      const re = new RegExp(`(?<!\\.)\\b(${[...propVars].join('|')})\\b`, 'g');
+      out = out.replace(re, '$$$$props.$1');
+    }
+    return out;
   };
 
   let script = rawScript
+    .replace(/\b(?:let|const)\s*\{([^}]+)\}\s*=\s*\$props\(\)\s*;?/g, (_, propsList) => {
+      propsList.split(',').map(p => p.trim()).filter(Boolean).forEach(p => {
+        const name = p.split(':')[0].split('=')[0].trim();
+        propVars.add(name);
+      });
+      return '';
+    })
     .replace(/\b(?:let|const)\s+([a-zA-Z_$][\w$]*)\s*=\s*\$state\(([^)]*)\)/g, (_, name, init) => {
       const compiledInit = rewrite(init);
       runeVars.add(name);
@@ -81,8 +96,35 @@ function compileSvelte5(source) {
   let id = 0;
   const listeners = [];
   const bindings = [];
+  const childMounts = [];
 
-  const html = template
+  // Parse Component tags (e.g. <CounterButton count={count} label="Click" />)
+  let html = template.replace(/<([A-Z][\w]*)\b([^>]*?)\/>/g, (_, compName, rawAttrs) => {
+    const compId = `comp_${id++}`;
+    const propEntries = [];
+
+    const attrRegex = /([a-zA-Z_$][\w$]*)\s*=\s*(?:\{([^}]+)\}|"([^"]*)")/g;
+    let match;
+    while ((match = attrRegex.exec(rawAttrs)) !== null) {
+      const [, propName, exprVal, strVal] = match;
+      if (exprVal !== undefined) {
+        propEntries.push(`get ${propName}() { return (${rewrite(exprVal.trim())}); }`);
+      } else {
+        propEntries.push(`${propName}: ${JSON.stringify(strVal)}`);
+      }
+    }
+
+    childMounts.push({
+      compId,
+      compName,
+      propsObj: `{ ${propEntries.join(', ')} }`
+    });
+
+    return `<span data-comp="${compId}"></span>`;
+  });
+
+  // Parse DOM events and text bindings
+  html = html
     .replace(/\bon:?([a-z]+)=\{([^}]+)\}/gi, (_, event, handler) => {
       const evId = `ev_${id++}`;
       listeners.push({ evId, event, handler: rewrite(handler.trim()) });
@@ -94,36 +136,73 @@ function compileSvelte5(source) {
       return `<span data-bind="${bindId}"></span>`;
     });
 
-  return `
-${RUNTIME_CODE}
+  return `{
+    mount(target, $$props = {}) {
+      ${rawStyle ? `const style = Object.assign(document.createElement('style'), { textContent: ${JSON.stringify(rawStyle)} }); document.head.appendChild(style);` : ''}
+      const root = document.createElement('div');
+      root.innerHTML = ${JSON.stringify(html)};
+      const children = [];
 
-function mount(target) {
-  ${rawStyle ? `const style = Object.assign(document.createElement('style'), { textContent: ${JSON.stringify(rawStyle)} }); document.head.appendChild(style);` : ''}
-  const root = document.createElement('div');
-  root.innerHTML = ${JSON.stringify(html)};
+      ${script}
 
-  ${script}
+      ${bindings.map(b => `
+      const node_${b.bindId} = root.querySelector('[data-bind="${b.bindId}"]');
+      $$effect(() => { if (node_${b.bindId}) node_${b.bindId}.textContent = (${b.expr}); });`).join('')}
 
-  ${bindings.map(b => `
-  const node_${b.bindId} = root.querySelector('[data-bind="${b.bindId}"]');
-  $$effect(() => { if (node_${b.bindId}) node_${b.bindId}.textContent = (${b.expr}); });`).join('')}
+      ${listeners.map(l => `
+      root.querySelector('[data-ev="${l.evId}"]')?.addEventListener('${l.event}', ${l.handler});`).join('')}
 
-  ${listeners.map(l => `
-  root.querySelector('[data-ev="${l.evId}"]')?.addEventListener('${l.event}', ${l.handler});`).join('')}
+      ${childMounts.map(c => `
+      const slot_${c.compId} = root.querySelector('[data-comp="${c.compId}"]');
+      if (slot_${c.compId} && typeof ${c.compName} !== 'undefined') {
+        children.push(${c.compName}.mount(slot_${c.compId}, ${c.propsObj}));
+      }`).join('')}
 
-  target.appendChild(root);
+      target.appendChild(root);
 
-  return {
-    destroy() {
-      root.remove();
-      ${rawStyle ? 'style.remove();' : ''}
+      return {
+        destroy() {
+          children.forEach(c => c.destroy());
+          root.remove();
+          ${rawStyle ? 'style.remove();' : ''}
+        }
+      };
     }
-  };
-}`.trim();
+  }`;
 }
 
-// 3. Component Source & Mount
-const svelte5Source = `
+// 3. Bundle Runtime + Child Components + Root App
+function compileSvelte5(appSource, components = {}) {
+  const compiledChildren = Object.entries(components)
+    .map(([name, src]) => `const ${name} = ${compileComponent(src)};`)
+    .join('\n');
+
+  const compiledApp = compileComponent(appSource);
+
+  return `(function() {
+    ${RUNTIME_CODE}
+    ${compiledChildren}
+    return ${compiledApp};
+  })()`;
+}
+
+// 4. Child Component Source
+const CounterButton = `
+<script>
+  let { label, count, doubled, onIncrement } = $props();
+\x3C/script>
+
+<button onclick={onIncrement}>
+  {label}: {count} (Doubled: {doubled})
+</button>
+
+<style>
+  button { font-size: 1.1rem; padding: 8px 14px; cursor: pointer; margin-right: 8px; }
+</style>
+`;
+
+// 5. Parent App Source
+const App = `
 <script>
   let count = $state(0);
   let doubled = $derived(count * 2);
@@ -137,17 +216,15 @@ const svelte5Source = `
   }
 \x3C/script>
 
-<button onclick={increment}>
-  Count: {count} (Doubled: {doubled})
-</button>
-
-<style>
-  button { font-size: 1.1rem; padding: 8px 14px; cursor: pointer; }
-</style>
+<h2>Mini Svelte 5 Components</h2>
+<CounterButton label="Primary Counter" count={count} doubled={doubled} onIncrement={increment} />
+<CounterButton label="Mirror Counter" count={count} doubled={doubled} onIncrement={increment} />
 `;
 
-const compiledCode = compileSvelte5(svelte5Source);
-new Function(compiledCode + '\nmount(document.body);')();
+// 6. Compile & Mount
+const compiledCode = compileSvelte5(App, { CounterButton });
+const appInstance = new Function('return ' + compiledCode)();
+appInstance.mount(document.body);
 </script>
 </body>
 </html>
